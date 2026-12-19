@@ -10,21 +10,75 @@ BASE = Path(__file__).parent
 st.set_page_config(page_title="Diabetes Prediction", page_icon="🩺", layout="centered")
 
 
-@st.cache_resource
-def load_model():
-    return joblib.load(BASE / "diabetes_model.pkl")
-
-
 @st.cache_data
 def load_info():
     path = BASE / "model_info.json"
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def retrain_model(info):
+    """Rebuild the pipeline from diabetes.csv with the tuned settings saved in model_info.json.
+
+    Used when diabetes_model.pkl is missing or was created with a different scikit-learn
+    version than the one installed here (pickles are not portable across versions).
+    """
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import train_test_split
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.tree import DecisionTreeClassifier
+
+    from preprocessing import ZERO_AS_MISSING, ZeroToNaN
+
+    classifiers = {
+        "KNN": (KNeighborsClassifier(), True),
+        "Decision Tree": (DecisionTreeClassifier(random_state=42), False),
+        "Random Forest": (RandomForestClassifier(random_state=42, n_jobs=-1), False),
+        "Logistic Regression": (LogisticRegression(max_iter=2000, random_state=42), True),
+    }
+    clf, scale = classifiers[info.get("best_model", "Random Forest")]
+
+    steps = [("zero_to_nan", ZeroToNaN(columns=ZERO_AS_MISSING)),
+             ("imputer", SimpleImputer(strategy="median"))]
+    if scale:
+        steps.append(("scaler", StandardScaler()))
+    steps.append(("model", clf))
+    pipe = Pipeline(steps)
+
+    params = {k: (None if v == "None" else v) for k, v in info.get("best_params", {}).items()}
+    pipe.set_params(**params)
+
+    df = pd.read_csv(BASE / "diabetes.csv")
+    X, y = df.drop(columns="Outcome"), df["Outcome"]
+    X_train, _, y_train, _ = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    pipe.fit(X_train, y_train)
+    return pipe
+
+
+@st.cache_resource(show_spinner="Preparing the model...")
+def load_model():
+    try:
+        return joblib.load(BASE / "diabetes_model.pkl")
+    except Exception:
+        # Missing file or scikit-learn version mismatch -> rebuild and overwrite the pickle
+        pipe = retrain_model(load_info())
+        try:
+            joblib.dump(pipe, BASE / "diabetes_model.pkl")
+        except OSError:
+            pass
+        return pipe
+
+
 try:
     model = load_model()
-except FileNotFoundError:
-    st.error("diabetes_model.pkl not found. Run the notebook first so the model is created next to app.py.")
+except Exception as e:
+    st.error(
+        "Could not load or rebuild the model. Make sure diabetes.csv, preprocessing.py and "
+        f"model_info.json are in the same folder as app.py.\n\nDetails: {e}"
+    )
     st.stop()
 
 info = load_info()
